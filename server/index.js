@@ -1,32 +1,28 @@
-
 import express from "express";
 import cors from "cors";
 import axios from "axios";
-import Database from "better-sqlite3";
 
-const PORT = process.env.PORT || 5174; // separate from Vite dev server
+// ---- lowdb (파일 기반 DB) 세팅 ----
+import { JSONFile } from "lowdb/node";
+import { Low } from "lowdb";
+
+const adapter = new JSONFile("db.json");
+const db = new Low(adapter, { favorites: [] }); // 기본 스키마
+await db.read();
+db.data ||= { favorites: [] };
+await db.write();
+
+const PORT = process.env.PORT || 5174;
 const app = express();
 app.use(cors());
 app.use(express.json());
-
-// --- Database setup ---
-const db = new Database("data.db");
-db.pragma("journal_mode = WAL");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS favorites (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL
-  );
-`);
-
-// --- Routes ---
 
 // Health check
 app.get("/api/health", (req, res) => {
   res.json({ ok: true, time: new Date().toISOString() });
 });
 
-// Proxy to external API (PokeAPI) and normalize response
+// PokéAPI 프록시 (HTTPS 외부 API 호출)
 app.get("/api/pokemon/:name", async (req, res) => {
   const { name } = req.params;
   try {
@@ -50,31 +46,35 @@ app.get("/api/pokemon/:name", async (req, res) => {
   }
 });
 
-// Favorites CRUD (minimal)
-app.get("/api/favorites", (req, res) => {
-  const stmt = db.prepare("SELECT id, name FROM favorites ORDER BY name ASC");
-  res.json(stmt.all());
+// Favorites: list
+app.get("/api/favorites", async (req, res) => {
+  await db.read();
+  res.json(db.data.favorites.map((name, idx) => ({ id: idx + 1, name })));
 });
 
-app.post("/api/favorites", (req, res) => {
+// Favorites: add (중복 방지)
+app.post("/api/favorites", async (req, res) => {
   const { name } = req.body || {};
   if (!name || typeof name !== "string") {
     return res.status(400).json({ error: "name is required" });
   }
-  try {
-    const stmt = db.prepare("INSERT OR IGNORE INTO favorites (name) VALUES (?)");
-    stmt.run(name.toLowerCase());
-    res.status(201).json({ ok: true, name: name.toLowerCase() });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to add favorite" });
+  await db.read();
+  const n = name.toLowerCase();
+  if (!db.data.favorites.includes(n)) {
+    db.data.favorites.push(n);
+    await db.write();
   }
+  res.status(201).json({ ok: true, name: n });
 });
 
-app.delete("/api/favorites/:name", (req, res) => {
-  const { name } = req.params;
-  const stmt = db.prepare("DELETE FROM favorites WHERE name = ?");
-  const result = stmt.run(name.toLowerCase());
-  res.json({ deleted: result.changes });
+// Favorites: delete
+app.delete("/api/favorites/:name", async (req, res) => {
+  const n = req.params.name.toLowerCase();
+  await db.read();
+  const before = db.data.favorites.length;
+  db.data.favorites = db.data.favorites.filter(x => x !== n);
+  await db.write();
+  res.json({ deleted: before - db.data.favorites.length });
 });
 
 app.listen(PORT, () => {
